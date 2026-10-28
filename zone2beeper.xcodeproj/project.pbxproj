@@ -399,6 +399,7 @@
 				DEVELOPMENT_TEAM = 7WT7Z7WT7V;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Zone2beeper-Info.plist";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Zone Beeper reads your heart rate during walking workouts to show BPM and give pace alerts.";
 				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Zone Beeper saves walking workouts so heart-rate data can be collected during the session.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -434,6 +435,7 @@
 				DEVELOPMENT_TEAM = 7WT7Z7WT7V;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Zone2beeper-Info.plist";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Zone Beeper reads your heart rate during walking workouts to show BPM and give pace alerts.";
 				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Zone Beeper saves walking workouts so heart-rate data can be collected during the session.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

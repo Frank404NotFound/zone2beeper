@@ -11,6 +11,9 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var workoutManager = WorkoutManager()
+    @State private var showingRangeSettings = false
+    @AppStorage("targetLowBPM") private var targetLowBPM = 120
+    @AppStorage("targetHighBPM") private var targetHighBPM = 140
 
     var body: some View {
         VStack(spacing: 28) {
@@ -39,7 +42,9 @@ struct ContentView: View {
                     }
                 } else {
                     Task {
-                        await workoutManager.requestAuthorizationAndStartWorkout()
+                        await workoutManager.requestAuthorizationAndStartWorkout(
+                            low: Double(targetLowBPM), high: Double(targetHighBPM)
+                        )
                     }
                 }
             } label: {
@@ -51,8 +56,17 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .disabled(workoutManager.isTransitioning)
+
+            Button("Target: \(targetLowBPM)–\(targetHighBPM) BPM") {
+                showingRangeSettings = true
+            }
+            .disabled(workoutManager.isWorkoutRunning || workoutManager.isTransitioning)
         }
         .padding()
+        .sheet(isPresented: $showingRangeSettings) {
+            HeartRateRangeSettings()
+        }
     }
 }
 
@@ -61,24 +75,29 @@ struct ContentView: View {
 final class WorkoutManager: NSObject {
     private let healthStore = HKHealthStore()
     private let speechSynthesizer = AVSpeechSynthesizer()
-    private let lowBPMThreshold = 120.0
-    private let highBPMThreshold = 140.0
-    private let sustainedDuration: TimeInterval = 15
-    private let outOfRangeAlertCooldown: TimeInterval = 60
-    private let periodicAnnouncementInterval: TimeInterval = 120
-    private let staleSampleLimit: TimeInterval = 30
+    private let staleSampleLimit = HeartRateAlertEvaluator.staleSampleLimit
+    private var lowBPMThreshold = 120.0
+    private var highBPMThreshold = 140.0
+    private var alertEvaluator: HeartRateAlertEvaluator?
 
+    private enum Lifecycle {
+        case idle, starting, running, ending
+    }
+
+    private var lifecycle: Lifecycle = .idle
+    private var startAttemptID: UUID?
     private var workoutSession: HKWorkoutSession?
     private var workoutBuilder: HKLiveWorkoutBuilder?
-    private var belowThresholdStart: Date?
-    private var aboveThresholdStart: Date?
-    private var lastOutOfRangeAlertDate: Date?
-    private var lastSpokenAlertDate: Date?
-    private var shouldConfirmInRange = false
+    private var workoutStartDate: Date?
+    private var workoutEndDate: Date?
+    private var isFinishingWorkout = false
+    private var lastSampleDate: Date?
+    private var freshnessTask: Task<Void, Never>?
 
     var currentBPM: Double?
     var statusText = "Ready"
-    var isWorkoutRunning = false
+    var isWorkoutRunning: Bool { lifecycle == .running }
+    var isTransitioning: Bool { lifecycle == .starting || lifecycle == .ending }
 
     override init() {
         super.init()
@@ -93,14 +112,23 @@ final class WorkoutManager: NSObject {
         return currentBPM.formatted(.number.precision(.fractionLength(0)))
     }
 
-    func requestAuthorizationAndStartWorkout() async {
+    func requestAuthorizationAndStartWorkout(low: Double, high: Double) async {
+        guard lifecycle == .idle, low > 0, low < high else { return }
+        let attemptID = UUID()
+        startAttemptID = attemptID
+        lowBPMThreshold = low
+        highBPMThreshold = high
+        lifecycle = .starting
+        statusText = "Starting walk…"
+        currentBPM = nil
+
         guard HKHealthStore.isHealthDataAvailable() else {
-            statusText = "Health data is not available on this device."
+            resetWorkoutState(status: "Health data is not available on this device.")
             return
         }
 
         guard let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate) else {
-            statusText = "Heart rate data is unavailable."
+            resetWorkoutState(status: "Heart rate data is unavailable.")
             return
         }
 
@@ -110,13 +138,18 @@ final class WorkoutManager: NSObject {
 
         do {
             try await healthStore.requestAuthorization(toShare: typesToShare, read: typesToRead)
-            try startWorkout()
+            guard lifecycle == .starting, startAttemptID == attemptID else { return }
+            try await startWorkout()
         } catch {
-            statusText = "HealthKit error: \(error.localizedDescription)"
+            // A session failure delegate may already have handled cleanup.
+            guard lifecycle == .starting, startAttemptID == attemptID else { return }
+            workoutSession?.end()
+            workoutBuilder?.discardWorkout()
+            resetWorkoutState(status: "Could not start workout: \(error.localizedDescription)")
         }
     }
 
-    private func startWorkout() throws {
+    private func startWorkout() async throws {
         let configuration = HKWorkoutConfiguration()
         configuration.activityType = .walking
         configuration.locationType = .outdoor
@@ -130,141 +163,143 @@ final class WorkoutManager: NSObject {
 
         session.delegate = self
         builder.delegate = self
+        workoutSession = session
+        workoutBuilder = builder
 
+        session.prepare()
+        // Give the paired sensor time to connect before starting collection.
+        try await Task.sleep(for: .seconds(3))
+        guard lifecycle == .starting, workoutSession === session else { return }
         let startDate = Date()
+        workoutStartDate = startDate
         session.startActivity(with: startDate)
+        try await builder.beginCollection(at: startDate)
+        guard lifecycle == .starting, workoutSession === session else { return }
 
-        Task {
-            do {
-                try await builder.beginCollection(at: startDate)
-                await MainActor.run {
-                    self.workoutSession = session
-                    self.workoutBuilder = builder
-                    self.isWorkoutRunning = true
-                    self.lastSpokenAlertDate = startDate
-                    self.statusText = "Walking workout running"
-                }
-            } catch {
-                await MainActor.run {
-                    self.statusText = "Could not start collection: \(error.localizedDescription)"
-                }
-            }
-        }
+        lifecycle = .running
+        alertEvaluator = HeartRateAlertEvaluator(startedAt: startDate)
+        statusText = "Waiting for heart rate…"
+        startFreshnessMonitor()
+        updateHeartRate(from: builder)
     }
 
     func endWorkout() async {
-        workoutSession?.end()
+        guard lifecycle == .running,
+              let session = workoutSession,
+              workoutBuilder != nil else { return }
+        lifecycle = .ending
+        statusText = "Finishing walk…"
+        freshnessTask?.cancel()
+        freshnessTask = nil
+        currentBPM = nil
+        speechSynthesizer.stopSpeaking(at: .immediate)
 
+        let endDate = Date()
+        workoutEndDate = endDate
+        session.stopActivity(with: endDate)
+    }
+
+    private func finishWorkout(session: HKWorkoutSession, builder: HKLiveWorkoutBuilder, endDate: Date) async {
         do {
-            _ = try await workoutBuilder?.finishWorkout()
+            try await builder.endCollection(at: endDate)
+            guard lifecycle == .ending, workoutSession === session else { return }
+            _ = try await builder.finishWorkout()
+            guard lifecycle == .ending, workoutSession === session else { return }
+            session.end()
             resetWorkoutState(status: "Workout saved")
         } catch {
-            resetWorkoutState(status: "Workout ended: \(error.localizedDescription)")
+            guard lifecycle == .ending, workoutSession === session else { return }
+            builder.discardWorkout()
+            session.end()
+            resetWorkoutState(status: "Could not save workout: \(error.localizedDescription)")
         }
     }
 
     private func resetWorkoutState(status: String) {
+        freshnessTask?.cancel()
+        freshnessTask = nil
         workoutSession = nil
         workoutBuilder = nil
-        belowThresholdStart = nil
-        aboveThresholdStart = nil
-        lastOutOfRangeAlertDate = nil
-        lastSpokenAlertDate = nil
-        shouldConfirmInRange = false
-        isWorkoutRunning = false
+        startAttemptID = nil
+        workoutStartDate = nil
+        workoutEndDate = nil
+        isFinishingWorkout = false
+        lastSampleDate = nil
+        currentBPM = nil
+        alertEvaluator = nil
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        lifecycle = .idle
         statusText = status
     }
 
+    private func startFreshnessMonitor() {
+        freshnessTask?.cancel()
+        freshnessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.lifecycle == .running else { return }
+                self.checkHeartRateFreshness(at: Date())
+            }
+        }
+    }
+
+    private func checkHeartRateFreshness(at date: Date) {
+        if lastSampleDate == nil, let workoutStartDate,
+           date.timeIntervalSince(workoutStartDate) > staleSampleLimit {
+            statusText = "No heart rate. Check your sensor and Health access."
+            return
+        }
+        guard let lastSampleDate, !isFreshSample(from: lastSampleDate, at: date) else { return }
+        if currentBPM != nil {
+            currentBPM = nil
+            alertEvaluator?.invalidateSampleHistory()
+            statusText = "Heart rate signal lost. Waiting for a fresh reading…"
+        }
+    }
+
     private func updateHeartRate(from builder: HKLiveWorkoutBuilder) {
-        guard let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate),
+        guard lifecycle == .running, workoutBuilder === builder,
+              let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate),
               let statistics = builder.statistics(for: heartRateType),
               let heartRate = statistics.mostRecentQuantity()?
-                .doubleValue(for: HKUnit.count().unitDivided(by: .minute())) else {
-            return
-        }
+                .doubleValue(for: HKUnit.count().unitDivided(by: .minute())),
+              let sampleDate = statistics.mostRecentQuantityDateInterval()?.end,
+              let workoutStartDate else { return }
 
+        let now = Date()
+        guard heartRate.isFinite, heartRate > 0,
+              sampleDate >= workoutStartDate,
+              isFreshSample(from: sampleDate, at: now),
+              lastSampleDate.map({ sampleDate > $0 }) ?? true else { return }
+
+        if let lastSampleDate, now.timeIntervalSince(lastSampleDate) > staleSampleLimit {
+            currentBPM = nil
+            alertEvaluator?.invalidateSampleHistory()
+        }
+        if currentBPM == nil {
+            statusText = "Walking workout running"
+        }
+        lastSampleDate = sampleDate
         currentBPM = heartRate
-
-        guard let sampleDate = statistics.mostRecentQuantityDateInterval()?.end else {
-            return
-        }
-
-        evaluateHeartRate(heartRate, sampleDate: sampleDate, at: Date())
+        evaluateHeartRate(heartRate, sampleDate: sampleDate, at: now)
     }
 
     private func evaluateHeartRate(_ bpm: Double, sampleDate: Date, at date: Date) {
-        guard isFreshSample(from: sampleDate, at: date) else {
-            return
-        }
-
-        if bpm < lowBPMThreshold {
-            aboveThresholdStart = nil
-            belowThresholdStart = belowThresholdStart ?? date
-
-            if hasStayedOutOfRange(since: belowThresholdStart, at: date),
-               canRepeatOutOfRangeAlert(at: date) {
-                if speak("speed up, \(bpmText(for: bpm)) BPM", at: date) {
-                    lastOutOfRangeAlertDate = date
-                    shouldConfirmInRange = true
-                }
-            }
-        } else if bpm > highBPMThreshold {
-            belowThresholdStart = nil
-            aboveThresholdStart = aboveThresholdStart ?? date
-
-            if hasStayedOutOfRange(since: aboveThresholdStart, at: date),
-               canRepeatOutOfRangeAlert(at: date) {
-                if speak("slow down, \(bpmText(for: bpm)) BPM", at: date) {
-                    lastOutOfRangeAlertDate = date
-                    shouldConfirmInRange = true
-                }
-            }
-        } else {
-            belowThresholdStart = nil
-            aboveThresholdStart = nil
-
-            if shouldConfirmInRange, speak("in range, \(bpmText(for: bpm)) BPM", at: date) {
-                shouldConfirmInRange = false
-            } else if canMakePeriodicAnnouncement(at: date) {
-                _ = speak("current heart rate, \(bpmText(for: bpm)) BPM", at: date)
-            }
+        guard let alert = alertEvaluator?.evaluate(
+            bpm: bpm, sampleDate: sampleDate, now: date,
+            low: lowBPMThreshold, high: highBPMThreshold
+        ) else { return }
+        if speak(alert.message, at: date) {
+            alertEvaluator?.recordSpoken(alert, at: date)
         }
     }
 
     private func isFreshSample(from sampleDate: Date, at date: Date) -> Bool {
-        date.timeIntervalSince(sampleDate) <= staleSampleLimit
-    }
-
-    private func hasStayedOutOfRange(since startDate: Date?, at date: Date) -> Bool {
-        guard let startDate else {
-            return false
-        }
-
-        return date.timeIntervalSince(startDate) >= sustainedDuration
-    }
-
-    private func canRepeatOutOfRangeAlert(at date: Date) -> Bool {
-        guard let lastOutOfRangeAlertDate else {
-            return true
-        }
-
-        return date.timeIntervalSince(lastOutOfRangeAlertDate) >= outOfRangeAlertCooldown
-    }
-
-    private func canMakePeriodicAnnouncement(at date: Date) -> Bool {
-        guard let lastSpokenAlertDate else {
-            return false
-        }
-
-        return date.timeIntervalSince(lastSpokenAlertDate) >= periodicAnnouncementInterval
-    }
-
-    private func bpmText(for bpm: Double) -> String {
-        bpm.formatted(.number.precision(.fractionLength(0)))
+        let age = date.timeIntervalSince(sampleDate)
+        return age >= 0 && age <= staleSampleLimit
     }
 
     private func speak(_ message: String, at date: Date) -> Bool {
-        lastSpokenAlertDate = date
         statusText = message.capitalized
 
         do {
@@ -305,6 +340,7 @@ extension WorkoutManager: AVSpeechSynthesizerDelegate {
         didFinish utterance: AVSpeechUtterance
     ) {
         Task { @MainActor in
+            guard !self.speechSynthesizer.isSpeaking else { return }
             self.deactivateAlertAudioSession()
         }
     }
@@ -314,6 +350,7 @@ extension WorkoutManager: AVSpeechSynthesizerDelegate {
         didCancel utterance: AVSpeechUtterance
     ) {
         Task { @MainActor in
+            guard !self.speechSynthesizer.isSpeaking else { return }
             self.deactivateAlertAudioSession()
         }
     }
@@ -346,12 +383,36 @@ extension WorkoutManager: HKWorkoutSessionDelegate {
         date: Date
     ) {
         Task { @MainActor in
-            self.isWorkoutRunning = toState == .running
+            guard self.workoutSession === workoutSession else { return }
+            if toState == .stopped, self.lifecycle == .starting {
+                self.workoutBuilder?.discardWorkout()
+                workoutSession.end()
+                self.resetWorkoutState(status: "Workout stopped before it could start.")
+            } else if toState == .stopped, self.lifecycle == .running || self.lifecycle == .ending,
+                      !self.isFinishingWorkout, let builder = self.workoutBuilder {
+                self.isFinishingWorkout = true
+                self.lifecycle = .ending
+                self.statusText = "Finishing walk…"
+                self.freshnessTask?.cancel()
+                self.freshnessTask = nil
+                self.currentBPM = nil
+                self.speechSynthesizer.stopSpeaking(at: .immediate)
+                let endDate = self.workoutEndDate ?? date
+                self.workoutEndDate = nil
+                await self.finishWorkout(session: workoutSession, builder: builder, endDate: endDate)
+            } else if toState == .ended, self.lifecycle != .idle {
+                self.workoutBuilder?.discardWorkout()
+                self.resetWorkoutState(status: "Workout ended unexpectedly.")
+            }
         }
     }
 
     nonisolated func workoutSession(_ workoutSession: HKWorkoutSession, didFailWithError error: Error) {
         Task { @MainActor in
+            guard self.workoutSession === workoutSession else { return }
+            self.workoutBuilder?.discardWorkout()
+            workoutSession.end()
+            self.speechSynthesizer.stopSpeaking(at: .immediate)
             self.resetWorkoutState(status: "Workout failed: \(error.localizedDescription)")
         }
     }
